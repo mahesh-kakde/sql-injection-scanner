@@ -4,29 +4,46 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>SQL Injection Scanner</title>
-    <link rel="icon" type="image/x-icon" href="silly_cat.ico">
-    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;600&display=swap" rel="stylesheet">
+    <link rel="icon" href="favicon.ico" sizes="any">
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div class="background-design">
-        <div class="circle small"></div>
-        <div class="circle medium"></div>
-        <div class="circle large"></div>
-    </div>
+    <main class="container">
+        <header class="page-header">
+            <h1>SQL Injection Scanner</h1>
+            <p class="lead">
+                Inspect HTML forms for SQL injection indicators by comparing per-parameter probes against a clean baseline response.
+            </p>
+        </header>
 
-    <div class="container">
-        <h1>SQL Injection Scanner</h1>
-        <div class="description">
-            <p>The <strong>SQL Injection Scanner</strong> is a tool designed to help developers identify potential vulnerabilities in their web applications. It allows you to input a URL and quickly scan for SQL injection risks.</p>
-        </div>
-        <div class="form-group">
-            <input type="text" id="urlInput" placeholder="Enter URL to scan">
-        </div>
-        <button id="submitBtn">Scan</button>
-        <div id="output"></div>
-        <footer>Developed By <span></span>Mahesh Kakde</footer>
-    </div>
+        <form id="scanForm" class="scan-form" novalidate>
+            <label for="urlInput" class="input-label">Target URL</label>
+            <div class="input-row">
+                <input
+                    type="url"
+                    id="urlInput"
+                    name="url"
+                    placeholder="https://example.com/login"
+                    autocomplete="url"
+                    required
+                >
+                <button type="submit" id="submitBtn">Scan URL</button>
+            </div>
+            <p class="form-hint">
+                Use on authorized targets only. Non-destructive syntax, boolean, and read-only union probes are sent per form field.
+            </p>
+        </form>
+
+        <section id="output" aria-live="polite" aria-atomic="false"></section>
+
+        <footer>
+            <p>Developed by Mahesh Kakde</p>
+        </footer>
+    </main>
 
     <script src="script.js"></script>
 </body>
