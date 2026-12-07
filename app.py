@@ -5,8 +5,10 @@ from bs4 import BeautifulSoup # type: ignore
 from flask_cors import CORS # type: ignore
 import ipaddress
 import os
+import re
 import requests # type: ignore
 import socket
+import time
 
 app = Flask(__name__)
 
@@ -215,37 +217,82 @@ def form_details(form):
         "inputs": inputs,
     }
 
-def vulnerable(response, payload):
-    errors = {
-        "quoted string not properly terminated",
-        "unclosed quotation mark after the character string",
-        "you have an error in your SQL syntax",
-        "mysql_fetch_array()",
-        "sql syntax",
-        "syntax error",
-        "warning: mysql",
-        "sql error",
-        "you have an error in your sql syntax",
-        "invalid query",
-    }
+TIME_DELAY_THRESHOLD = 4.0
 
-    for error in errors:
-        if error in response.content.decode().lower():
-            return True
+SQL_ERROR_PATTERNS = (
+    re.compile(r"you have an error in your sql syntax"),
+    re.compile(r"warning:\s*mysql"),
+    re.compile(r"mysql_fetch_array\(\)"),
+    re.compile(r"mysqli_fetch"),
+    re.compile(r"check the manual that corresponds to your (?:mysql|mariadb) server version"),
+    re.compile(r"quoted string not properly terminated"),
+    re.compile(r"unclosed quotation mark after the character string"),
+    re.compile(r"incorrect syntax near"),
+    re.compile(r"microsoft ole db provider for sql server"),
+    re.compile(r"odbc sql server driver"),
+    re.compile(r"pg_query\(\)|pg_exec\(\)|postgresql query failed"),
+    re.compile(r"unterminated quoted string at or near"),
+    re.compile(r"invalid input syntax for type"),
+    re.compile(r"sqlite3\.operationalerror|sqlite_error|unrecognized token:"),
+    re.compile(r'near ".*?": syntax error'),
+    re.compile(r"ora-\d{5}"),
+    re.compile(r"sqlstate\[\w+\]"),
+    re.compile(r"java\.sql\.sqlexception"),
+    re.compile(r"sql syntax|sql error|invalid query"),
+)
 
-    if response.status_code == 500:
-        return True
 
-    if "admin" in response.text.lower():
-        return True
+def _response_text(response):
+    text = getattr(response, "text", None)
+    if isinstance(text, str):
+        return text
+    content = getattr(response, "content", b"")
+    if isinstance(content, bytes):
+        return content.decode("utf-8", errors="replace")
+    return str(content or "")
 
-    if "Welcome, admin" in response.text:
-        return True
 
-    if payload in response.text:
-        return True
+def analyze_response(
+    response,
+    payload="",
+    baseline=None,
+    response_time=None,
+    baseline_time=None,
+):
+    """Compare a probe response against a baseline and return (is_vulnerable, evidence)."""
+    resp_lower = _response_text(response).lower()
+    base_lower = _response_text(baseline).lower() if baseline is not None else ""
 
-    return False
+    for pattern in SQL_ERROR_PATTERNS:
+        match = pattern.search(resp_lower)
+        if match and not pattern.search(base_lower):
+            return True, f"New database error signature detected: '{match.group(0)}'"
+
+    base_status = baseline.status_code if baseline is not None else 200
+    if base_status < 500 and response.status_code >= 500:
+        return True, f"Server error transition: HTTP {base_status} -> HTTP {response.status_code}"
+
+    if (
+        payload in TIME_BASED_PAYLOADS
+        and response_time is not None
+        and baseline_time is not None
+    ):
+        delta = response_time - baseline_time
+        if delta >= TIME_DELAY_THRESHOLD:
+            return True, f"Response delayed by +{delta:.2f}s over {baseline_time:.2f}s baseline"
+
+    return False, None
+
+
+def vulnerable(response, payload="", baseline=None, response_time=None, baseline_time=None):
+    is_vuln, _ = analyze_response(
+        response,
+        payload=payload,
+        baseline=baseline,
+        response_time=response_time,
+        baseline_time=baseline_time,
+    )
+    return is_vuln
 
 def _prepare_form_inputs(fields):
     """Build baseline form payload and ordered unique injectable parameter names."""
@@ -279,6 +326,12 @@ def _submit_form(method, action_url, data):
     return safe_request("GET", action_url, params=data)
 
 
+def _timed_submit(method, action_url, data):
+    start = time.monotonic()
+    response = _submit_form(method, action_url, data)
+    return response, time.monotonic() - start
+
+
 def sql_injection_scan(url):
     forms = get_forms(url)
     result = []
@@ -298,21 +351,31 @@ def sql_injection_scan(url):
         if not injectable_fields:
             continue
 
+        baseline_res, baseline_time = _timed_submit(method, action_url, base_data)
+
         for param_name in injectable_fields:
             for payload in payloads:
                 test_data = dict(base_data)
                 prefix = base_data.get(param_name, "") or "test"
                 test_data[param_name] = f"{prefix}{payload}"
 
-                res = _submit_form(method, action_url, test_data)
+                res, elapsed = _timed_submit(method, action_url, test_data)
+                is_vuln, evidence = analyze_response(
+                    res,
+                    payload=payload,
+                    baseline=baseline_res,
+                    response_time=elapsed,
+                    baseline_time=baseline_time,
+                )
 
-                if vulnerable(res, payload):
+                if is_vuln:
                     result.append({
                         "url": action_url,
                         "parameter": param_name,
                         "payload": payload,
+                        "evidence": evidence,
                         "vulnerability": "SQL Injection Detected",
-                        "description": f"SQL Injection vulnerability detected on parameter '{param_name}' using the payload\n'{payload}'.\nThis attack can manipulate the SQL query to bypass authentication or access sensitive data.\n\n"
+                        "description": f"SQL Injection vulnerability detected on parameter '{param_name}' using payload '{payload}' ({evidence})."
                     })
                 else:
                     result.append({
