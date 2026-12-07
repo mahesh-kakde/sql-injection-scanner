@@ -4,6 +4,9 @@ __pycache__/
 *.pyo
 *.pyd
 .env
+.venv/
+venv/
+.pytest_cache/
 
 # Node/JS build
 node_modules/
