@@ -3,6 +3,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit # type: ignore
 from bs4 import BeautifulSoup # type: ignore
 from flask_cors import CORS # type: ignore
+import html
+import io
 import ipaddress
 import os
 import re
@@ -332,10 +334,18 @@ def _timed_submit(method, action_url, data):
     return response, time.monotonic() - start
 
 
+DEFAULT_REMEDIATION = (
+    "Use parameterized queries (prepared statements) or an ORM with bound parameters, "
+    "validate input types, and suppress raw database error messages in HTTP responses."
+)
+
+
 def sql_injection_scan(url):
     forms = get_forms(url)
-    result = []
+    findings = []
     payloads = load_payloads()
+    forms_scanned = 0
+    parameters_tested = 0
 
     for form in forms:
         details = form_details(form)
@@ -351,6 +361,8 @@ def sql_injection_scan(url):
         if not injectable_fields:
             continue
 
+        forms_scanned += 1
+        parameters_tested += len(injectable_fields)
         baseline_res, baseline_time = _timed_submit(method, action_url, base_data)
 
         for param_name in injectable_fields:
@@ -369,36 +381,97 @@ def sql_injection_scan(url):
                 )
 
                 if is_vuln:
-                    result.append({
+                    findings.append({
                         "url": action_url,
+                        "method": method.upper(),
                         "parameter": param_name,
                         "payload": payload,
                         "evidence": evidence,
+                        "severity": "High",
                         "vulnerability": "SQL Injection Detected",
-                        "description": f"SQL Injection vulnerability detected on parameter '{param_name}' using payload '{payload}' ({evidence})."
-                    })
-                else:
-                    result.append({
-                        "url": action_url,
-                        "parameter": param_name,
-                        "payload": payload,
-                        "vulnerability": "No Vulnerability Detected",
-                        "description": "No SQL injection vulnerability detected with this payload.\nThe system appears to be protected against this attack vector."
+                        "remediation": DEFAULT_REMEDIATION,
+                        "description": (
+                            f"SQL Injection vulnerability detected on parameter '{param_name}' "
+                            f"({method.upper()} {action_url}) using payload '{payload}': {evidence}."
+                        ),
                     })
 
-    return result
+    return {
+        "target_url": url,
+        "forms_found": len(forms),
+        "forms_scanned": forms_scanned,
+        "parameters_tested": parameters_tested,
+        "payloads_tested": len(payloads),
+        "vulnerable_count": len(findings),
+        "findings": findings,
+    }
 
-def generate_report(results):
-    report_filename = "sql_injection_report.html"
-    with open(report_filename, "w") as f:
-        f.write("<html><body>")
-        f.write("<h1>SQL Injection Vulnerability Report</h1>")
-        f.write("<ul>")
-        for result in results:
-            f.write(f"<li>{result['url']}: {result['vulnerability']} - {result['description']}</li>")
-        f.write("</ul>")
-        f.write("</body></html>")
-    return report_filename
+
+def _esc(value):
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def generate_report(scan_data):
+    """Render an HTML-escaped vulnerability report string without writing to disk."""
+    if isinstance(scan_data, list):
+        summary = {
+            "target_url": "",
+            "forms_found": 0,
+            "forms_scanned": 0,
+            "parameters_tested": 0,
+            "payloads_tested": 0,
+            "vulnerable_count": len(scan_data),
+            "findings": scan_data,
+        }
+    else:
+        findings = scan_data.get("findings") or []
+        summary = {
+            "target_url": scan_data.get("target_url", ""),
+            "forms_found": scan_data.get("forms_found", 0),
+            "forms_scanned": scan_data.get("forms_scanned", 0),
+            "parameters_tested": scan_data.get("parameters_tested", 0),
+            "payloads_tested": scan_data.get("payloads_tested", 0),
+            "vulnerable_count": scan_data.get("vulnerable_count", len(findings)),
+            "findings": findings,
+        }
+
+    items_html = []
+    for item in summary["findings"]:
+        items_html.append(
+            "<li>"
+            f"<strong>{_esc(item.get('vulnerability', 'Finding'))}</strong> "
+            f"[{_esc(item.get('severity', 'High'))}] — "
+            f"<code>{_esc(item.get('method', ''))} {_esc(item.get('url', ''))}</code> | "
+            f"Parameter: <code>{_esc(item.get('parameter', ''))}</code> | "
+            f"Payload: <code>{_esc(item.get('payload', ''))}</code><br>"
+            f"Evidence: {_esc(item.get('evidence', ''))}<br>"
+            f"Remediation: {_esc(item.get('remediation', DEFAULT_REMEDIATION))}"
+            "</li>"
+        )
+
+    findings_block = (
+        f"<ul>{''.join(items_html)}</ul>"
+        if items_html
+        else "<p>No SQL injection vulnerabilities detected.</p>"
+    )
+
+    return (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
+        "<title>SQL Injection Vulnerability Report</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;line-height:1.5;}"
+        "code{background:#f4f4f4;padding:0.1rem 0.3rem;border-radius:3px;}li{margin-bottom:1rem;}</style>"
+        "</head><body>"
+        "<h1>SQL Injection Vulnerability Report</h1>"
+        f"<p><strong>Target:</strong> <code>{_esc(summary['target_url'])}</code></p>"
+        f"<p><strong>Forms found:</strong> {_esc(summary['forms_found'])} | "
+        f"<strong>Forms scanned:</strong> {_esc(summary['forms_scanned'])} | "
+        f"<strong>Parameters tested:</strong> {_esc(summary['parameters_tested'])} | "
+        f"<strong>Payloads tested:</strong> {_esc(summary['payloads_tested'])} | "
+        f"<strong>Vulnerabilities:</strong> {_esc(summary['vulnerable_count'])}</p>"
+        f"{findings_block}"
+        "</body></html>"
+    )
+
 
 @app.route('/', methods=['POST'])
 def scan_url():
@@ -412,17 +485,32 @@ def scan_url():
 
     try:
         validated_url = validate_target_url(url)
-        results = sql_injection_scan(validated_url)
+        scan_summary = sql_injection_scan(validated_url)
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
     except TargetRequestError as exc:
         return jsonify({"message": str(exc)}), exc.status_code
 
-    return jsonify({"results": results})
+    return jsonify(scan_summary)
 
-@app.route('/download_report')
+
+@app.route('/download_report', methods=['POST'])
 def download_report():
-    return send_file("sql_injection_report.html", as_attachment = True)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("findings"), list):
+        return jsonify({"message": "Request body must be a scan report object with a 'findings' list"}), 400
+    if not all(isinstance(item, dict) for item in body["findings"]):
+        return jsonify({"message": "All items in 'findings' must be JSON objects"}), 400
+
+    report_html = generate_report(body)
+    buffer = io.BytesIO(report_html.encode("utf-8"))
+    buffer.seek(0)
+    return send_file(
+        buffer,
+        mimetype="text/html",
+        as_attachment=True,
+        download_name="sql_injection_report.html",
+    )
 
 if __name__ == '__main__':
     debug_mode = os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}
