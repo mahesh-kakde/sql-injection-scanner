@@ -1,25 +1,101 @@
 from flask import Flask, request, jsonify, send_file # type: ignore
-from urllib3.poolmanager import PoolManager # type: ignore
-from requests.adapters import HTTPAdapter # type: ignore
-from urllib.parse import urljoin # type: ignore
+from urllib.parse import urljoin, urlsplit # type: ignore
 from bs4 import BeautifulSoup # type: ignore
 from flask_cors import CORS # type: ignore
+import ipaddress
+import os
 import requests # type: ignore
-import ssl # type: ignore
-import os # type: ignore
+import socket
 
 app = Flask(__name__)
-CORS(app)
 
-class SSLAdapter(HTTPAdapter):
-    def init_poolmanager(self, *args, **kwargs):
-        context = ssl.create_default_context()
-        context.set_ciphers('ALL')
-        kwargs['ssl_context'] = context
-        return super().init_poolmanager(*args, **kwargs)
+DEFAULT_ALLOWED_ORIGINS = ["http://127.0.0.1:5000", "http://localhost:5000"]
+
+
+def get_allowed_origins():
+    raw = os.environ.get("CORS_ALLOWED_ORIGINS")
+    if not raw:
+        return DEFAULT_ALLOWED_ORIGINS
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+CORS(app, origins=get_allowed_origins())
 
 session = requests.Session()
-session.mount('https://', SSLAdapter())
+
+
+def _allow_private_targets():
+    return os.environ.get("ALLOW_PRIVATE_TARGETS", "").lower() in {"1", "true", "yes"}
+
+
+def _is_disallowed_ip(ip_str):
+    ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_target_url(url):
+    """Validate URL scheme/host and reject private/non-global targets unless allowed."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string")
+
+    parsed = urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("Only http and https URLs are supported")
+    if not parsed.hostname:
+        raise ValueError("URL must include a valid hostname")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs with embedded credentials are not allowed")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        addr_info = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve target hostname") from exc
+
+    if not addr_info:
+        raise ValueError("Could not resolve target hostname")
+
+    if not _allow_private_targets():
+        for entry in addr_info:
+            ip_str = entry[4][0]
+            if _is_disallowed_ip(ip_str):
+                raise ValueError("Scanning private, loopback, or non-global addresses is disabled")
+
+    return parsed.geturl()
+
+
+def safe_request(method, url, max_redirects=5, **kwargs):
+    """Issue an HTTP request while validating the initial URL and every redirect hop."""
+    current_url = validate_target_url(url)
+    current_method = method.upper()
+    request_kwargs = dict(kwargs)
+    request_kwargs["allow_redirects"] = False
+
+    for _ in range(max_redirects + 1):
+        response = session.request(current_method, current_url, **request_kwargs)
+        location = response.headers.get("Location")
+        if response.status_code in {301, 302, 303, 307, 308} and location:
+            current_url = validate_target_url(urljoin(current_url, location))
+            request_kwargs.pop("params", None)
+            if response.status_code in {301, 302, 303} and current_method != "HEAD":
+                current_method = "GET"
+                request_kwargs.pop("data", None)
+                request_kwargs.pop("json", None)
+            continue
+        return response
+
+    raise ValueError("Too many redirects")
 
 def load_payloads(filepath = "payloads.txt"):
     """Load SQL injection payloads from a file."""
@@ -28,7 +104,7 @@ def load_payloads(filepath = "payloads.txt"):
     return payloads
 
 def get_forms(url):
-    soup = BeautifulSoup(session.get(url).content, "html.parser")
+    soup = BeautifulSoup(safe_request("GET", url).content, "html.parser")
     return soup.find_all("form")
 
 def form_details(form):
@@ -103,9 +179,9 @@ def sql_injection_scan(url):
             action_url = urljoin(url, details["action"])
 
             if details["method"].lower() == "post":
-                res = session.post(action_url, data = data)
+                res = safe_request("POST", action_url, data = data)
             elif details["method"].lower() == "get":
-                res = session.get(action_url, params = data)
+                res = safe_request("GET", action_url, params = data)
 
             if vulnerable(res, payload):
                 result.append({
@@ -142,7 +218,11 @@ def scan_url():
     if not url:
         return jsonify({"message": "URL is required"}), 400
 
-    results = sql_injection_scan(url)
+    try:
+        validated_url = validate_target_url(url)
+        results = sql_injection_scan(validated_url)
+    except ValueError as exc:
+        return jsonify({"message": str(exc)}), 400
 
     return jsonify({"results": results})
 
@@ -151,4 +231,7 @@ def download_report():
     return send_file("sql_injection_report.html", as_attachment = True)
 
 if __name__ == '__main__':
-    app.run(debug = True)
+    debug_mode = os.environ.get("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}
+    host = os.environ.get("FLASK_HOST", "127.0.0.1")
+    port = int(os.environ.get("FLASK_PORT", "5000"))
+    app.run(host=host, port=port, debug=debug_mode)
