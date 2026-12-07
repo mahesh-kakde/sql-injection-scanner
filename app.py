@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_file # type: ignore
+from flask import Flask, request, jsonify, send_file, send_from_directory # type: ignore
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit # type: ignore
 from bs4 import BeautifulSoup # type: ignore
@@ -12,7 +12,8 @@ import requests # type: ignore
 import socket
 import time
 
-app = Flask(__name__)
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+app = Flask(__name__, static_folder=str(FRONTEND_DIR), static_url_path="")
 
 DEFAULT_ALLOWED_ORIGINS = ["http://127.0.0.1:5000", "http://localhost:5000"]
 
@@ -471,6 +472,11 @@ def generate_report(scan_data):
         f"{findings_block}"
         "</body></html>"
     )
+
+
+@app.route('/', methods=['GET'])
+def serve_index():
+    return send_from_directory(FRONTEND_DIR, "index.html")
 
 
 @app.route('/', methods=['POST'])
