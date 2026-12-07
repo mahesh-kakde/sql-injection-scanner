@@ -158,26 +158,62 @@ def get_forms(url):
     soup = BeautifulSoup(response.content, "html.parser")
     return soup.find_all("form")
 
+NON_INJECTABLE_TYPES = {"submit", "button", "reset", "image", "file", "hidden"}
+SUPPORTED_FORM_METHODS = {"get", "post"}
+
+
+def _default_field_value(field_type, raw_value):
+    if raw_value:
+        return raw_value
+    if field_type == "hidden":
+        return ""
+    if field_type == "email":
+        return "test@example.com"
+    if field_type == "number":
+        return "1"
+    return "test"
+
+
+def _extract_select_value(select_tag):
+    selected = select_tag.find("option", selected=True)
+    option = selected or select_tag.find("option")
+    if option is None:
+        return ""
+    return option.attrs.get("value", option.get_text(strip=True))
+
+
 def form_details(form):
-    detailsOfForm = {}
-    action = form.attrs.get("action")
-    method = form.attrs.get("method", "get")
+    """Extract normalized form action, method, and named controls."""
+    action = form.attrs.get("action") or ""
+    method = (form.attrs.get("method") or "get").strip().lower()
     inputs = []
 
-    for input_tag in form.find_all("input"):
-        input_type = input_tag.attrs.get("type", "text")
-        input_name = input_tag.attrs.get("name")
-        input_value = input_tag.attrs.get("value", "")
+    for tag in form.find_all(["input", "textarea", "select"]):
+        input_name = tag.attrs.get("name")
+        if not input_name:
+            continue
+
+        if tag.name == "input":
+            input_type = (tag.attrs.get("type") or "text").strip().lower()
+            input_value = tag.attrs.get("value") or ""
+        elif tag.name == "textarea":
+            input_type = "textarea"
+            input_value = tag.get_text() or ""
+        else:
+            input_type = "select"
+            input_value = _extract_select_value(tag)
+
         inputs.append({
             "type": input_type,
             "name": input_name,
             "value": input_value,
         })
 
-    detailsOfForm['action'] = action
-    detailsOfForm['method'] = method
-    detailsOfForm['inputs'] = inputs
-    return detailsOfForm
+    return {
+        "action": action,
+        "method": method,
+        "inputs": inputs,
+    }
 
 def vulnerable(response, payload):
     errors = {
@@ -211,6 +247,38 @@ def vulnerable(response, payload):
 
     return False
 
+def _prepare_form_inputs(fields):
+    """Build baseline form payload and ordered unique injectable parameter names."""
+    base_data = {}
+    injectable_fields = []
+    seen_injectable = set()
+
+    for field in fields:
+        name = field["name"]
+        field_type = field["type"]
+        if field_type in {"button", "reset", "image", "file"}:
+            continue
+        if field_type == "submit":
+            if field["value"] and name not in base_data:
+                base_data[name] = field["value"]
+            continue
+
+        if name not in base_data:
+            base_data[name] = _default_field_value(field_type, field["value"])
+
+        if field_type not in NON_INJECTABLE_TYPES and name not in seen_injectable:
+            seen_injectable.add(name)
+            injectable_fields.append(name)
+
+    return base_data, injectable_fields
+
+
+def _submit_form(method, action_url, data):
+    if method == "post":
+        return safe_request("POST", action_url, data=data)
+    return safe_request("GET", action_url, params=data)
+
+
 def sql_injection_scan(url):
     forms = get_forms(url)
     result = []
@@ -218,37 +286,43 @@ def sql_injection_scan(url):
 
     for form in forms:
         details = form_details(form)
+        method = details["method"]
+        if method not in SUPPORTED_FORM_METHODS:
+            continue
 
-        for payload in payloads:
-            data = {}
-            for input_tag in details["inputs"]:
-                if input_tag["type"] == "hidden" or input_tag["value"]:
-                    data[input_tag['name']] = input_tag["value"] + payload
-                elif input_tag["type"] != "submit":
-                    data[input_tag["name"]] = f"test{payload}"
+        action_url = urljoin(url, details["action"])
+        if urlsplit(action_url).scheme.lower() not in {"http", "https"}:
+            continue
 
-            action_url = urljoin(url, details["action"])
+        base_data, injectable_fields = _prepare_form_inputs(details["inputs"])
+        if not injectable_fields:
+            continue
 
-            if details["method"].lower() == "post":
-                res = safe_request("POST", action_url, data = data)
-            elif details["method"].lower() == "get":
-                res = safe_request("GET", action_url, params = data)
+        for param_name in injectable_fields:
+            for payload in payloads:
+                test_data = dict(base_data)
+                prefix = base_data.get(param_name, "") or "test"
+                test_data[param_name] = f"{prefix}{payload}"
 
-            if vulnerable(res, payload):
-                result.append({
-                    "url": action_url,
-                    "payload": payload,
-                    "vulnerability": "SQL Injection Detected",
-                    "description": f"SQL Injection vulnerability detected using the payload\n'{payload}'.\nThis attack can manipulate the SQL query to bypass authentication or access sensitive data.\n\n"
-                })
-            else:
-                result.append({
-                    "url": action_url,
-                    "payload": payload,
-                    "vulnerability": "No Vulnerability Detected",
-                    "description": "No SQL injection vulnerability detected with this payload.\nThe system appears to be protected against this attack vector."
-                })
-    
+                res = _submit_form(method, action_url, test_data)
+
+                if vulnerable(res, payload):
+                    result.append({
+                        "url": action_url,
+                        "parameter": param_name,
+                        "payload": payload,
+                        "vulnerability": "SQL Injection Detected",
+                        "description": f"SQL Injection vulnerability detected on parameter '{param_name}' using the payload\n'{payload}'.\nThis attack can manipulate the SQL query to bypass authentication or access sensitive data.\n\n"
+                    })
+                else:
+                    result.append({
+                        "url": action_url,
+                        "parameter": param_name,
+                        "payload": payload,
+                        "vulnerability": "No Vulnerability Detected",
+                        "description": "No SQL injection vulnerability detected with this payload.\nThe system appears to be protected against this attack vector."
+                    })
+
     return result
 
 def generate_report(results):
