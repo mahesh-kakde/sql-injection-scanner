@@ -47,7 +47,15 @@ def test_e2e_scan_workflow_and_report_download(scanner_server_url, mock_target_u
             page.goto(scanner_server_url)
             page.wait_for_load_state("networkidle")
 
-            # Verify no horizontal overflow and initial hidden output
+            # Verify page title, footer links, no horizontal overflow, and initial hidden output
+            assert page.title() == "sql-injection-scanner | Mahesh Kakde"
+            author_link = page.locator("footer a", has_text="Mahesh Kakde")
+            assert author_link.get_attribute("href") == "https://maheshkakde.com"
+            assert author_link.get_attribute("rel") == "noopener noreferrer"
+            repo_link = page.locator("footer a", has_text="GitHub Repository")
+            assert repo_link.get_attribute("href") == "https://github.com/mahesh-kakde/sql-injection-scanner"
+            assert repo_link.get_attribute("rel") == "noopener noreferrer"
+
             has_overflow = page.evaluate(
                 "document.documentElement.scrollWidth > document.documentElement.clientWidth"
             )
