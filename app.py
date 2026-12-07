@@ -76,15 +76,33 @@ def validate_target_url(url):
     return parsed.geturl()
 
 
-def safe_request(method, url, max_redirects=5, **kwargs):
+DEFAULT_REQUEST_TIMEOUT = 10
+
+
+class TargetRequestError(Exception):
+    """Raised when an HTTP request to a target URL fails."""
+
+    def __init__(self, message, status_code=502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def safe_request(method, url, max_redirects=5, timeout=DEFAULT_REQUEST_TIMEOUT, **kwargs):
     """Issue an HTTP request while validating the initial URL and every redirect hop."""
     current_url = validate_target_url(url)
     current_method = method.upper()
     request_kwargs = dict(kwargs)
     request_kwargs["allow_redirects"] = False
+    request_kwargs["timeout"] = timeout
 
     for _ in range(max_redirects + 1):
-        response = session.request(current_method, current_url, **request_kwargs)
+        try:
+            response = session.request(current_method, current_url, **request_kwargs)
+        except requests.Timeout as exc:
+            raise TargetRequestError("Target request timed out", status_code=504) from exc
+        except requests.RequestException as exc:
+            raise TargetRequestError(f"Target request failed: {exc}", status_code=502) from exc
+
         location = response.headers.get("Location")
         if response.status_code in {301, 302, 303, 307, 308} and location:
             current_url = validate_target_url(urljoin(current_url, location))
@@ -126,7 +144,18 @@ def load_payloads(filepath=None, include_time_based=None):
     return list(dict.fromkeys(payloads))
 
 def get_forms(url):
-    soup = BeautifulSoup(safe_request("GET", url).content, "html.parser")
+    response = safe_request("GET", url)
+    if response.status_code >= 400 and response.status_code != 401:
+        raise TargetRequestError(
+            f"Target returned HTTP {response.status_code}",
+            status_code=502,
+        )
+
+    content_type = response.headers.get("Content-Type", "").lower()
+    if content_type and "html" not in content_type and "xml" not in content_type:
+        raise ValueError("Target URL did not return an HTML page")
+
+    soup = BeautifulSoup(response.content, "html.parser")
     return soup.find_all("form")
 
 def form_details(form):
@@ -234,10 +263,14 @@ def generate_report(results):
         f.write("</body></html>")
     return report_filename
 
-@app.route('/', methods = ['POST'])
+@app.route('/', methods=['POST'])
 def scan_url():
-    url = request.get_json().get('url')
-    if not url:
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"message": "Request body must be a JSON object"}), 400
+
+    url = body.get("url")
+    if not isinstance(url, str) or not url.strip():
         return jsonify({"message": "URL is required"}), 400
 
     try:
@@ -245,6 +278,8 @@ def scan_url():
         results = sql_injection_scan(validated_url)
     except ValueError as exc:
         return jsonify({"message": str(exc)}), 400
+    except TargetRequestError as exc:
+        return jsonify({"message": str(exc)}), exc.status_code
 
     return jsonify({"results": results})
 
